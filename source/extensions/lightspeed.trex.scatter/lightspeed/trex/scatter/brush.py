@@ -36,6 +36,14 @@ from __future__ import annotations
 import logging
 from typing import Callable, Optional
 
+try:  # pragma: no cover - import guard exercised only by environment
+    import omni.kit.commands as _kit_commands  # type: ignore
+
+    HAS_KIT_COMMANDS = True
+except ImportError:  # pragma: no cover - exercised only without Kit installed
+    _kit_commands = None  # type: ignore
+    HAS_KIT_COMMANDS = False
+
 from .models import BrushSettings, SurfaceHit
 from .palette import AssetPalette
 from .writer import ScatterLayerError
@@ -133,6 +141,15 @@ class ScatterBrush:
         self._active: bool = False
         self._authored_this_stroke: int = 0
         self._last_hit: Optional[SurfaceHit] = None
+        # Placements accumulated during the current stroke and committed in a
+        # SINGLE ``author_placements`` call on ``end_stroke`` (commit-on-release).
+        # Authoring per drag sample recomposed the giant capture stage ~33x/sec
+        # and made a stroke take minutes; batching to one call per stroke (paired
+        # with the writer's ``Sdf.ChangeBlock``) makes it one recompose.
+        # Ordered [target, inverse, placements] segments for the active stroke. A stroke can
+        # cross several captured meshes and each placement is in its target's object space,
+        # so the target has to travel with the placements rather than being read at commit.
+        self._pending_segments: list = []
         # Most recent user-facing warning (testable flag; ``None`` when clear).
         self._last_warning: Optional[str] = None
         # Most recent user-facing error (testable flag; ``None`` when clear).
@@ -224,7 +241,12 @@ class ScatterBrush:
         self._active = True
         self._authored_this_stroke = 0
         self._last_hit = None
-        # Exactly one undo group per stroke (Requirement 11.1).
+        self._pending_segments = []
+        # Exactly one undo group per stroke (Requirement 11.1). The group is kept even though
+        # the stroke now executes a single command: it guarantees one undo step if a stroke
+        # ever needs more than one command, which a multi-target stroke plausibly will. What
+        # was broken before was not the grouping but that the group contained no executed
+        # command at all, so Ctrl+Z had nothing to revert.
         self._writer.open_undo_group(_UNDO_GROUP_LABEL)
 
     def continue_stroke(self, screen_pos: object) -> None:
@@ -248,38 +270,151 @@ class ScatterBrush:
         if hit is None:
             return  # painting over empty space is a no-op, not an error (Property 7)
 
+        self.apply_hit(hit)
+
+    def apply_hit(self, hit: SurfaceHit) -> list:
+        """Author one drag sample from a pre-computed world-space surface hit.
+
+        The same logic as :meth:`continue_stroke` but driven by an already
+        resolved :class:`SurfaceHit` instead of a synchronous raycast. This is
+        what the viewport paint layer calls from its (asynchronous) RTX pick
+        callback, where the world position under the cursor arrives via a
+        callback rather than a blocking query.
+
+        Returns the placements accepted into the pending batch (so the caller can
+        draw an instant overlay "echo" of the just-placed stamp while USD/HdRemix
+        catch up). Returns an empty list on a no-op: when the stroke is not
+        active, when the hit is closer than ``spacing`` to the last accepted hit,
+        or when the density cap is reached.
+        """
+        if not self._active or hit is None:
+            return []
+
         if self._last_hit is not None:
             moved = _world_distance(hit.point, self._last_hit.point)
             if moved < self._settings.spacing:
-                return  # too close to the previous stamp; skip to keep density even
+                return []  # too close to the previous stamp; skip to keep density even
 
         if self._authored_this_stroke >= self._settings.max_instances_per_stroke:
-            return  # safety cap reached; stop adding for this stroke (Property 1)
+            return []  # safety cap reached; stop adding for this stroke (Property 1)
 
         placements = self._sampler.sample(hit, self._settings, self._palette)
         remaining = self._settings.max_instances_per_stroke - self._authored_this_stroke
         placements = placements[:remaining]
 
-        try:
-            self._writer.author_placements(placements)
-        except ScatterLayerError as exc:
-            # Missing / read-only mod or scatter layer: abort the stroke leaving
-            # every layer unchanged and surface a clear error (Req 10.5 / 14.4).
-            self._abort_stroke(str(exc))
-            return
-        except Exception as exc:  # noqa: BLE001 - any writer failure aborts the stroke
-            # Any other authoring failure is treated the same way: abort, close
-            # the undo group cleanly, and surface the error (design Req 3.6).
-            self._abort_stroke(f"{_AUTHORING_FAILED_PREFIX}{exc}")
-            return
-
+        # Defer authoring: accumulate this sample and commit the whole stroke as one
+        # undoable command on ``end_stroke`` (mouse-up). The spacing throttle, density cap
+        # and miss-is-a-noop semantics are unchanged -- only the moment the writer is
+        # touched moves to release, so the stage recomposes once per stroke.
+        #
+        # Accumulated per target mesh, not as one flat list. Placements are stored in the
+        # target's object space and the extension re-points the writer's target as the
+        # cursor crosses onto another mesh, so authoring a whole stroke against whichever
+        # target happened to be current last would anchor everything to the wrong mesh.
+        self._append_to_segment(placements)
         self._authored_this_stroke += len(placements)
         # Advance the spacing anchor only on an accepted hit (design
         # Postconditions; keeps Property 7's "miss does not advance" invariant).
         self._last_hit = hit
+        return placements
+
+    def _current_target(self):
+        """The writer's target mesh and inverse transform, as of this sample."""
+        return (
+            getattr(self._writer, "_target_mesh", None),
+            getattr(self._writer, "_target_inv", None),
+        )
+
+    def _append_to_segment(self, placements: list) -> None:
+        """Add placements to the open segment, starting a new one if the target changed."""
+        if not placements:
+            return
+        target, inverse = self._current_target()
+        if self._pending_segments and self._pending_segments[-1][0] == target:
+            self._pending_segments[-1][2].extend(placements)
+            return
+        self._pending_segments.append([target, inverse, list(placements)])
+
+    def flush_pending(self) -> None:
+        """Retained for interface parity; a stroke is no longer authored mid-flight.
+
+        The viewport overlay used to call this on a 0.12 s throttle so paint appeared
+        progressively. It now does nothing, for two reasons. Correctness: the whole stroke has
+        to be one undoable command, and authoring part of it early would leave fragments that
+        Ctrl+Z could not reach. Performance: republishing the PointInstancer arrays per flush
+        is O(existing + added), so an 84-flush stroke rewrote 1.7 M array elements against
+        40 k for a single publication, and measured 570 ms against 399 ms.
+
+        Live feedback is unaffected -- the overlay draws the stamp immediately and does not
+        depend on the stage being authored.
+        """
+        return
+
+    def _commit_pending(self) -> None:
+        """Author the whole stroke as one undoable command.
+
+        Executes a single ``ScatterStrokeCommand`` through ``omni.kit.commands`` so Ctrl+Z
+        reverts the entire stroke. Previously this performed direct ``Sdf`` edits inside an
+        ``omni.kit.undo`` group; a group containing no executed command is not undoable, so
+        undo did nothing at all.
+
+        Pending state is cleared only after the command succeeds. The previous order cleared
+        first, so a failed author silently discarded the stroke.
+        """
+        segments = [seg for seg in self._pending_segments if seg[2]]
+        if not segments:
+            return
+        try:
+            if HAS_KIT_COMMANDS:
+                _kit_commands.execute(
+                    "ScatterStrokeCommand", writer=self._writer, segments=segments
+                )
+            else:
+                # Without Kit there is no command system to make this undoable. Author
+                # directly so the offline suite and any headless use still work, rather
+                # than silently dropping the stroke.
+                self._author_segments_directly(segments)
+        except ScatterLayerError as exc:
+            # Missing / read-only mod or scatter layer (Req 10.5 / 14.4). The command rolls
+            # its own partial work back, so the layer is unchanged and the stroke is kept.
+            self._last_hit = None
+            self._surface_error(str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - any writer failure surfaces, never crashes
+            self._last_hit = None
+            self._surface_error(f"{_AUTHORING_FAILED_PREFIX}{exc}")
+            return
+        self._pending_segments = []
+
+    def _author_segments_directly(self, segments: list) -> None:
+        """Author segments without the command system (no Kit available).
+
+        Mirrors ``ScatterStrokeCommand._author``: each segment is authored against its own
+        target, and the writer's target is restored afterwards.
+        """
+        set_target = getattr(self._writer, "set_target_mesh", None)
+        previous = (
+            getattr(self._writer, "_target_mesh", None),
+            getattr(self._writer, "_target_inv", None),
+        )
+        try:
+            for target, inverse, placements in segments:
+                if not placements:
+                    continue
+                if callable(set_target):
+                    set_target(target, inverse)
+                self._writer.author_placements(placements)
+        finally:
+            if callable(set_target):
+                set_target(previous[0], previous[1])
 
     def end_stroke(self) -> None:
-        """Finish the stroke, closing the undo group opened by ``begin_stroke``.
+        """Finish the stroke: commit any remaining placements, then close the group.
+
+        Placements not yet committed by a mid-stroke :meth:`flush_pending` are
+        authored here (commit-on-release for the tail of the stroke), then the
+        per-stroke undo group opened by ``begin_stroke`` is closed. If authoring
+        fails the error is surfaced and the group is still closed so none leaks.
 
         Idempotent and safe to call when no stroke is active (no undo group is
         closed in that case), so a stray pointer-up never closes a group the
@@ -288,8 +423,12 @@ class ScatterBrush:
         if not self._active:
             return
         self._active = False
-        # Close the single per-stroke undo group (Requirement 11.1).
-        self._writer.close_undo_group()
+        try:
+            self._commit_pending()
+        finally:
+            # Close the single per-stroke undo group even if authoring failed, so a failed
+            # stroke never leaves a group open for the next one to nest inside.
+            self._writer.close_undo_group()
 
     # -- warnings --------------------------------------------------------
 
@@ -317,7 +456,7 @@ class ScatterBrush:
 
         Writers that do not expose ``ensure_scatter_layer`` (e.g. recording test
         fakes) are assumed writable; any layer failure then surfaces at author
-        time in :meth:`continue_stroke` instead.
+        time in :meth:`end_stroke` instead.
         """
         ensure = getattr(self._writer, "ensure_scatter_layer", None)
         if not callable(ensure):
@@ -331,27 +470,6 @@ class ScatterBrush:
         except Exception as exc:  # noqa: BLE001 - any layer failure blocks the stroke
             self._surface_error(f"Scatter layer unavailable: {exc}")
             return False
-
-    def _abort_stroke(self, message: str) -> None:
-        """Abort the active stroke after a writer failure; surface the error.
-
-        Closes the per-stroke undo group cleanly so no open group leaks, marks
-        the stroke inactive (so subsequent ``continue_stroke`` calls are
-        no-ops), resets the spacing anchor, and surfaces the error. Because the
-        writer authors all-or-nothing per call, no partial authoring remains
-        when this is reached for a missing/read-only layer.
-        """
-        was_active = self._active
-        self._active = False
-        self._last_hit = None
-        if was_active:
-            try:
-                self._writer.close_undo_group()
-            except Exception:  # noqa: BLE001 - closing the group must not raise
-                _LOGGER.exception(
-                    "Scatter brush: error closing undo group while aborting stroke"
-                )
-        self._surface_error(message)
 
     def _surface_error(self, message: str) -> None:
         """Record, log, and forward a user-facing error to the handler."""

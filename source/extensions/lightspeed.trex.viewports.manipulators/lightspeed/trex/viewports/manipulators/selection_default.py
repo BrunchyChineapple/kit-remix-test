@@ -68,6 +68,12 @@ class SelectionDefault(IManipulator):
             carb.log_error("No picking support in omni.hydratexture")
             return
 
+        # Paint Mode (scatter brush) active: ignore selection gestures entirely
+        # so a paint click/drag never selects, deselects, or box-selects.
+        if GlobalSelection.get_instance().paint_suppressed:
+            self.__reset_state()
+            return
+
         # We only care about rect and mode changes
         if item != model.get_item("ndc_rect") and item != model.get_item("mode"):
             return

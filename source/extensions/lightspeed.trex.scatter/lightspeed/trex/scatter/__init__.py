@@ -21,4 +21,12 @@ Submodules (added by later tasks):
     extension   -- omni.ext.IExt entry point that wires everything together
 """
 
-__all__: list[str] = []
+# Kit discovers the extension entry point by importing this package module and
+# searching it for ``omni.ext.IExt`` subclasses. The class therefore MUST be
+# imported into the package namespace here -- otherwise Kit finds no IExt,
+# never calls ``on_startup``, and the extension loads with no visible surface
+# (matching how lightspeed.trex.menu.workfile / .control.stagecraft expose
+# their own entry-point classes from __init__).
+from .extension import ScatterBrushExtension
+
+__all__: list[str] = ["ScatterBrushExtension"]

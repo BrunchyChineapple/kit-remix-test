@@ -113,6 +113,14 @@ class ViewportEventDelegate:
         # Do not use horizontal scroll at all (do we want to hide this behind a setting, or allow it for speed
         # but not zoom)
         x = 0
+        # Scatter Brush Paint Mode owns the wheel: route it to brush radius
+        # (accumulated into a shared setting the scatter overlay consumes) and
+        # do NOT zoom the camera.
+        _settings = carb.settings.get_settings()
+        if _settings.get("/exts/lightspeed.trex.scatter/paint_active"):
+            acc = _settings.get("/exts/lightspeed.trex.scatter/wheel_accum") or 0.0
+            _settings.set("/exts/lightspeed.trex.scatter/wheel_accum", acc + y)
+            return
         # Try to apply flight speed first (should be applied when flight-mode key is active)
         if self.adjust_flight_speed(x, y):
             return

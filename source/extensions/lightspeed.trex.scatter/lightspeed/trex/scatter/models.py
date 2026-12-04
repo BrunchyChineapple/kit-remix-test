@@ -118,6 +118,7 @@ class BrushSettings:
     scale_range: Tuple[float, float]  # uniform scale multiplier, 0 < min <= max
     align_to_normal: bool = True  # DEFAULT ON: orient up-axis to the surface normal
     normal_blend: float = 1.0  # 0..1 blend between world-up and surface normal
+    per_stamp_rotation: bool = False  # one shared random yaw per stamp (vs per-clump)
     seed: int = 0  # RNG seed for reproducibility
     max_instances_per_stroke: int = 10000  # safety cap
     instancing_mode: InstancingMode = DEFAULT_INSTANCING_MODE
@@ -207,11 +208,18 @@ class AssetRef:
         - ``prim_path`` is a non-empty path string
         - ``layer_id`` is a string
         - ``weight > 0`` (selection weight)
+
+    Optional per-asset scale range (``scale_min``/``scale_max``): when both are
+    set they OVERRIDE the brush's global scale range for this asset only, so a
+    mixed brush (e.g. grass + rocks) can scale each asset independently. ``None``
+    (the default) means "use the brush's global scale range".
     """
 
     prim_path: str  # source prim to reference
     layer_id: str  # identifier of the layer providing the source
     weight: float = 1.0  # selection weight, > 0
+    scale_min: object = None  # optional per-asset min scale (float or None)
+    scale_max: object = None  # optional per-asset max scale (float or None)
 
     def __post_init__(self) -> None:
         self.validate()
@@ -223,6 +231,25 @@ class AssetRef:
             raise ValueError(f"layer_id must be a string, got {self.layer_id!r}")
         if not self.weight > 0:
             raise ValueError(f"weight must be > 0, got {self.weight}")
+        if self.scale_min is not None or self.scale_max is not None:
+            if self.scale_min is None or self.scale_max is None:
+                raise ValueError(
+                    "scale_min and scale_max must both be set or both be None, "
+                    f"got ({self.scale_min}, {self.scale_max})"
+                )
+            if not float(self.scale_min) > 0:
+                raise ValueError(f"scale_min must be > 0, got {self.scale_min}")
+            if not float(self.scale_min) <= float(self.scale_max):
+                raise ValueError(
+                    f"scale range must be ordered (min <= max), got "
+                    f"({self.scale_min}, {self.scale_max})"
+                )
+
+    def scale_range_or(self, default: Tuple[float, float]) -> Tuple[float, float]:
+        """Return this asset's own scale range, or ``default`` when unset."""
+        if self.scale_min is not None and self.scale_max is not None:
+            return (float(self.scale_min), float(self.scale_max))
+        return default
 
 
 @dataclass(frozen=True)

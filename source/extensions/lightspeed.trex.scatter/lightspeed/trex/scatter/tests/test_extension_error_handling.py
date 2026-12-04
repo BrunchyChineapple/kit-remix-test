@@ -324,12 +324,13 @@ def test_read_only_layer_at_begin_aborts_before_opening_undo_group() -> None:
 
 
 def test_read_only_layer_at_author_aborts_stroke_and_closes_group() -> None:
-    """A writer failure during authoring aborts the stroke and closes the group.
+    """A writer failure when committing on release surfaces and closes the group.
 
-    ``begin_stroke`` opens exactly one undo group (the layer looked writable);
-    the first ``continue_stroke`` then fails to author and the brush aborts:
-    it closes the undo group cleanly (no open group leaks), surfaces the error,
-    deactivates the stroke, and authors nothing further.
+    ``begin_stroke`` opens exactly one undo group (the layer looked writable)
+    and the drag samples accumulate without touching the writer. On
+    ``end_stroke`` the brush commits the stroke in a single ``author_placements``
+    call which fails: the brush surfaces the error, closes the undo group
+    cleanly (no open group leaks), and deactivates the stroke.
 
     Validates: Requirements 10.5, 14.4
     """
@@ -340,10 +341,17 @@ def test_read_only_layer_at_author_aborts_stroke_and_closes_group() -> None:
     assert writer.open_count == 1
     assert brush.is_active is True
 
+    # Authoring is deferred to release: a drag sample writes nothing yet.
     brush.continue_stroke((0.6, 0.6))
+    assert writer.author_count == 0
+    assert brush.last_error is None
+    assert brush.is_active is True
 
-    # The stroke aborted: the undo group was closed (not left open) and the
-    # brush is no longer active.
+    brush.end_stroke()
+
+    # The single commit-on-release author call failed: the undo group was closed
+    # (not left open) and the brush is no longer active.
+    assert writer.author_count == 1
     assert writer.close_count == 1
     assert brush.is_active is False
     assert writer.open_count == writer.close_count  # no dangling open group
@@ -353,18 +361,18 @@ def test_read_only_layer_at_author_aborts_stroke_and_closes_group() -> None:
     assert "read-only" in brush.last_error
     assert errors == [brush.last_error]
 
-    # Further drag samples after the abort do nothing.
+    # Further drag samples after the failed commit do nothing (stroke is over).
     before = writer.author_count
     brush.continue_stroke((0.7, 0.7))
     assert writer.author_count == before
 
 
 def test_aborted_stroke_can_be_followed_by_a_clean_end_stroke() -> None:
-    """Calling ``end_stroke`` after an abort is a harmless no-op.
+    """A second ``end_stroke`` after a failed commit is a harmless no-op.
 
-    The abort already closed the single per-stroke undo group, so a trailing
-    ``end_stroke`` (e.g. from a pointer-up after the failure) must not close a
-    second time.
+    The first ``end_stroke`` committed (and failed), closing the single
+    per-stroke undo group, so a trailing ``end_stroke`` (e.g. from a duplicate
+    pointer-up) must not close a second time.
 
     Validates: Requirements 10.5
     """
@@ -373,6 +381,7 @@ def test_aborted_stroke_can_be_followed_by_a_clean_end_stroke() -> None:
 
     brush.begin_stroke((0.5, 0.5))
     brush.continue_stroke((0.6, 0.6))
+    brush.end_stroke()
     assert writer.close_count == 1
 
     # Trailing pointer-up: no second close.

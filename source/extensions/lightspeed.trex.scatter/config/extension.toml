@@ -43,6 +43,26 @@ icon = ""
 # `pxr` itself is not a Kit extension; it is delivered by `omni.usd.libs`,
 # which is the host-available carrier for the USD libraries (Requirement 1.5).
 "omni.usd.libs" = {}
+# StageCraft left-bar registry: the tool's primary, layout-surviving entry
+# point. Declaring it guarantees the sidebar extension loads before this one so
+# `import lightspeed.trex.sidebar` resolves when entry points are registered.
+"lightspeed.trex.sidebar" = {}
+# Menu service used to add the secondary "Tools/Scatter Brush" menu entry
+# (same service lightspeed.trex.menu.workfile uses for File/Edit/Help).
+"omni.kit.menu.utils" = {}
+# Trex viewport accessors. The stock omni.kit.viewport.utility.get_active_viewport
+# returns None inside the toolkit, so the brush resolves the active viewport via
+# lightspeed.trex.viewports.shared.widget (get_active_viewport / get_viewport_api).
+"lightspeed.trex.viewports.shared.widget" = {}
+# Toolkit file picker (omni.flux.utils.widget.file_pickers.open_file_picker)
+# used by the "Add From File..." button to import on-disk USD brush assets.
+"omni.flux.utils.widget" = {}
+# Viewport layer registry: lets the brush register a mouse-capturing overlay
+# (the paint layer) on top of the viewport (RegisterViewportLayer).
+"omni.kit.viewport.registry" = {}
+# RTX picking used to resolve the world-space point under the cursor while
+# painting (viewport_api_request_query_hdremix), same path as the Teleport tool.
+"lightspeed.hydra.remix.core" = {}
 
 # NOTE: `omni.ext` (extension lifecycle) and `pxr` (USD Python bindings) are
 # both required at runtime but are provided implicitly by the Kit kernel and by

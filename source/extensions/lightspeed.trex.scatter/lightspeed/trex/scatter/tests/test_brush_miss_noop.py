@@ -166,7 +166,6 @@ def test_miss_is_noop_with_zero_spacing(steps: List[Tuple]) -> None:
     brush.begin_stroke(("hit", (0.0, 0.0, 0.0)))
 
     for step in steps:
-        before_calls = len(writer.author_calls)
         before_authored = brush.authored_this_stroke
         before_anchor = brush._last_hit  # white-box: capture anchor identity
 
@@ -174,22 +173,27 @@ def test_miss_is_noop_with_zero_spacing(steps: List[Tuple]) -> None:
 
         if step[0] == "miss":
             # Property 7: a miss authors zero prims for this sample ...
-            assert len(writer.author_calls) == before_calls
             assert brush.authored_this_stroke == before_authored
             # ... and does not advance/reset the spacing anchor.
             assert brush._last_hit is before_anchor
         else:
-            # With spacing 0 every hit is accepted and authored exactly once.
-            assert len(writer.author_calls) == before_calls + 1
+            # With spacing 0 every hit is accepted and accumulated exactly once.
             assert brush.authored_this_stroke == before_authored + _PLACEMENTS_PER_HIT
-            # The anchor advances to the hit just authored (only on hits).
+            # The anchor advances to the hit just accepted (only on hits).
             assert brush._last_hit is not None
             assert brush._last_hit.point == step[1]
 
+    # Authoring is deferred to release: nothing is written until end_stroke.
+    assert writer.author_calls == []
+
     brush.end_stroke()
-    # Sanity: total authored matches the number of hit samples.
+    # On release the whole stroke commits in ONE author call (or none, if the
+    # stroke had no hits) carrying every accumulated placement.
     hit_count = sum(1 for s in steps if s[0] == "hit")
-    assert writer.author_calls == [_PLACEMENTS_PER_HIT] * hit_count
+    if hit_count:
+        assert writer.author_calls == [hit_count * _PLACEMENTS_PER_HIT]
+    else:
+        assert writer.author_calls == []
 
 
 @given(
@@ -211,23 +215,26 @@ def test_misses_between_hits_do_not_advance_anchor(near_distance: float, n_misse
     brush, writer, _ = _make_brush(spacing=spacing)
     brush.begin_stroke(("hit", (0.0, 0.0, 0.0)))
 
-    # First real hit at the origin -> authored, anchor = origin.
+    # First real hit at the origin -> accepted, anchor = origin.
     brush.continue_stroke(("hit", (0.0, 0.0, 0.0)))
-    assert writer.author_calls == [_PLACEMENTS_PER_HIT]
+    assert brush.authored_this_stroke == _PLACEMENTS_PER_HIT
     anchor = brush._last_hit
     assert anchor is not None
 
     # A run of misses must not touch the anchor (identity preserved each time).
     for _ in range(n_misses):
         before_anchor = brush._last_hit
-        before_calls = len(writer.author_calls)
+        before_authored = brush.authored_this_stroke
         brush.continue_stroke(("miss",))
         assert brush._last_hit is before_anchor  # not advanced/reset by miss
-        assert len(writer.author_calls) == before_calls  # nothing authored
+        assert brush.authored_this_stroke == before_authored  # nothing accepted
 
     # A follow-up hit closer than spacing to the (unchanged) anchor is skipped.
     brush.continue_stroke(("hit", (near_distance, 0.0, 0.0)))
-    assert writer.author_calls == [_PLACEMENTS_PER_HIT]  # no new authoring
+    assert brush.authored_this_stroke == _PLACEMENTS_PER_HIT  # no new placements
     assert brush._last_hit is anchor  # anchor still the original hit
 
+    # Authoring is deferred: only the single accepted hit commits on release.
+    assert writer.author_calls == []
     brush.end_stroke()
+    assert writer.author_calls == [_PLACEMENTS_PER_HIT]

@@ -1,0 +1,55 @@
+# Manifest for the RTX Remix Toolkit "SpeedTree Replace" extension.
+#
+# Select a captured mesh in the StageCraft viewport and replace it with a
+# SpeedTree asset (ingested USD, or a raw SpeedTree .obj/.fbx/.stgmat/.zip),
+# auto-fitted to the original's size/position. Mirrors the scatter brush's
+# scaffolding conventions: declare ONLY host-available dependencies so the
+# extension always loads; import the heavier ingest plugins lazily so a missing
+# ingest backend degrades gracefully instead of blocking the whole extension.
+
+[package]
+version = "0.1.0"
+title = "RTX Remix SpeedTree Replace"
+description = "Replace a selected captured mesh with a SpeedTree asset (auto double-sided foliage, opacity, normal encoding) auto-fitted to the original's size and position."
+authors = ["RTX Remix Modding"]
+category = "Lightspeed"
+keywords = ["lightspeed", "trex", "remix", "speedtree", "replace", "vegetation", "foliage", "ingest"]
+readme = "docs/README.md"
+changelog = "docs/CHANGELOG.md"
+repository = ""
+preview_image = ""
+icon = ""
+
+# --- Host-available dependencies (must all resolve or the ext won't load) ---
+[dependencies]
+"omni.ui" = {}                                   # panel UI
+"omni.usd" = {}                                  # stage/context/selection
+"omni.usd.libs" = {}                             # pxr (Usd, UsdGeom, Sdf, Gf)
+"omni.kit.commands" = {}                         # AddReference command + omni.kit.undo
+"omni.kit.menu.utils" = {}                       # Tools/ menu entry
+"omni.flux.utils.widget" = {}                    # file_pickers.open_file_picker
+# The replacement/asset-replacement cores that do the real reference authoring
+# and mod-layer lookup (backing the toolkit's Asset Replacements panel).
+"lightspeed.trex.asset_replacements.core.shared" = {}
+"lightspeed.trex.replacement.core.shared" = {}
+"lightspeed.trex.contexts" = {}                  # StageCraft context name
+
+# NOTE: the in-process ingest backend (omni.flux.validator.manager.core /
+# .mass.core + the validator plugins + omni.flux.asset_importer.core +
+# lightspeed.trex.app.resources) is imported LAZILY inside ingest.py, NOT listed
+# here. Those are only guaranteed present in the full RTX Remix app
+# (lightspeed.app.trex, which loads IngestCraft); listing them as hard deps would
+# make the extension fail to load in StageCraft-only. Ingest-from-raw therefore
+# works where the backend is available and degrades to a clear message otherwise
+# (a pre-ingested USD always works).
+#
+# `omni.ext` and `pxr` are provided by the kernel / omni.usd.libs and must not be
+# listed as extension dependencies.
+
+[[python.module]]
+name = "lightspeed.trex.speedtree"
+
+[[test]]
+dependencies = [
+    "omni.kit.test",
+]

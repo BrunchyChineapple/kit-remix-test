@@ -74,10 +74,24 @@ class GlobalSelection:
         self._cur_manipulators = []
         self._manipulators_by_category: dict[str, dict[str, sc.Manipulator]] = {}
         self._manipulators: dict[str, sc.Manipulator] = {}
+        # When True, viewport object/box picking is suppressed (no selection
+        # changes). The scatter brush sets this while Paint Mode is active so a
+        # paint click/drag doesn't lock the Remix selection onto the ground mesh
+        # or draw a marquee selection -- the brush anchors to the mesh under the
+        # ring on its own without needing the selection.
+        self._paint_suppressed = False
 
     @staticmethod
     def get_instance():
         return GlobalSelection._instance
+
+    @property
+    def paint_suppressed(self) -> bool:
+        return self._paint_suppressed
+
+    def set_paint_suppressed(self, value: bool) -> None:
+        """Suppress (or restore) viewport selection picking, used by Paint Mode."""
+        self._paint_suppressed = bool(value)
 
     def set_manipulators(self, manipulators, category="lights"):
         """Replace the manipulators for the given category and update the cache of all manipulators"""
@@ -89,6 +103,11 @@ class GlobalSelection:
 
     def finalize_selection(self, picked_prims, picked_manipulators, picking_mode):
         """Finalize selection by setting the selected prims in the USD context"""
+        if self._paint_suppressed:
+            # Paint Mode active: ignore picks so painting never changes selection.
+            self._picking_mode = omni.usd.PickingMode.RESET_AND_SELECT
+            self._cur_manipulators = []
+            return
         usd_context = self._viewport_api.usd_context
         if usd_context:
             picked_prims = list(picked_prims)
@@ -149,6 +168,9 @@ class GlobalSelection:
 
     # Request prim/manipulator pick in the rect (can be a click)
     def add_prim_selection(self, viewport_api, args):
+        if self._paint_suppressed:
+            # Paint Mode active: don't issue a pick at all (no select / no box).
+            return
         self._viewport_api = viewport_api
         self._picking_mode = args[2]
         if args[0][0] != args[1][0] or args[0][1] != args[1][1]:
